@@ -28,6 +28,7 @@
 
 #include <cstdint>
 #include <future>
+#include <map>
 
 namespace caspar { namespace core {
 
@@ -48,7 +49,9 @@ class image_mixer
 
     virtual void update_aspect_ratio(double aspect_ratio) = 0;
 
-    virtual std::future<std::tuple<array<const std::uint8_t>, std::shared_ptr<texture>>>
+    virtual std::future<std::tuple<std::shared_future<array<const std::uint8_t>>,
+                                   std::shared_ptr<texture>,
+                                   std::map<frame_buffer_format, const_frame::image_buffer_provider_t>>>
     render(const struct video_format_desc& format_desc) = 0;
 
     class mutable_frame create_frame(const void* tag, const struct pixel_format_desc& desc) override = 0;

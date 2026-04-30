@@ -40,6 +40,8 @@
 #include <tbb/parallel_for.h>
 #include <tbb/scalable_allocator.h>
 
+#include <atomic>
+
 namespace caspar { namespace decklink {
 
 std::vector<int32_t> create_int_matrix(const std::vector<float>& matrix)
@@ -247,11 +249,16 @@ class v210_strategy
     std::vector<int32_t> color_matrix;
     __m128i              black_batch;
     uint8_t              bpc;
+    core::color_space    color_space;
+    mutable std::atomic<uint64_t> gpu_progressive_frames_{0};
+    mutable std::atomic<uint64_t> gpu_interlaced_frames_{0};
+    mutable std::atomic<uint64_t> cpu_fallback_frames_{0};
 
   public:
     explicit v210_strategy(core::color_space color_space, uint8_t bpc)
         : color_matrix(create_int_matrix(color_space == core::color_space::bt2020 ? bt2020 : bt709))
         , bpc(bpc)
+        , color_space(color_space)
     {
         // setup black batch (6 pixels of black, encoded as v210)
         ARGBPixel<> black[6];
@@ -369,6 +376,51 @@ class v210_strategy
                                                     const core::const_frame&       frame2,
                                                     BMDFieldDominance              field_dominance)
     {
+        if (!config.key_only && frame1 && channel_format_desc.format == decklink_format_desc.format &&
+            !config.has_subregion_geometry()) {
+            try {
+                auto format = color_space == core::color_space::bt2020 ? core::frame_buffer_format::v210_bt2020
+                                                                        : core::frame_buffer_format::v210_bt709;
+                if (field_dominance == bmdProgressiveFrame) {
+                    auto image_data = frame1.image_data(format);
+                    auto count = ++gpu_progressive_frames_;
+                    if (count == 1 || count % 300 == 0) {
+                        CASPAR_LOG(trace) << L"decklink frame-path v210 gpu-progressive frames: " << count;
+                    }
+                    return std::shared_ptr<void>(const_cast<std::uint8_t*>(image_data.data()),
+                                                 [image_data](void*) mutable {});
+                }
+
+                if (frame2) {
+                    auto field1 = frame1.image_data(format);
+                    auto field2 = frame2.image_data(format);
+                    auto image_data = allocate_frame_data(decklink_format_desc);
+                    auto row_bytes = get_row_bytes(decklink_format_desc.width);
+                    auto top_first = field_dominance == bmdUpperFieldFirst;
+                    auto* dst = reinterpret_cast<std::uint8_t*>(image_data.get());
+                    auto* top = top_first ? field1.data() : field2.data();
+                    auto* bottom = top_first ? field2.data() : field1.data();
+
+                    for (int y = 0; y < decklink_format_desc.height; ++y) {
+                        auto* source = (y % 2 == 0 ? top : bottom) + static_cast<std::size_t>(y) * row_bytes;
+                        std::memcpy(dst + static_cast<std::size_t>(y) * row_bytes, source, row_bytes);
+                    }
+
+                    auto count = ++gpu_interlaced_frames_;
+                    if (count == 1 || count % 300 == 0) {
+                        CASPAR_LOG(trace) << L"decklink frame-path v210 gpu-interlaced frames: " << count;
+                    }
+                    return image_data;
+                }
+            } catch (...) {
+                // Fall back to the existing CPU SIMD packer when GPU v210 is unavailable.
+            }
+        }
+
+        auto fallback_count = ++cpu_fallback_frames_;
+        if (fallback_count == 1 || fallback_count % 300 == 0) {
+            CASPAR_LOG(trace) << L"decklink frame-path v210 cpu-fallback frames: " << fallback_count;
+        }
         std::shared_ptr<void> image_data = allocate_frame_data(decklink_format_desc);
 
         if (field_dominance != bmdProgressiveFrame) {
@@ -395,6 +447,15 @@ class v210_strategy
         }
 
         return image_data;
+    }
+
+    core::monitor::state state() const override
+    {
+        core::monitor::state state;
+        state["gpu-progressive-frames"] = gpu_progressive_frames_.load();
+        state["gpu-interlaced-frames"]  = gpu_interlaced_frames_.load();
+        state["cpu-fallback-frames"]    = cpu_fallback_frames_.load();
+        return state;
     }
 
     template <typename T>

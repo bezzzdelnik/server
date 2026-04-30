@@ -88,10 +88,21 @@ struct mixer::impl
              tag = this]() mutable {
                 auto desc = pixel_format_desc(pixel_format::bgra);
                 desc.planes.push_back(pixel_format_desc::plane(format_desc.width, format_desc.height, 4, depth));
-                std::vector<array<const uint8_t>> image_data;
-                auto                              tuple = std::move(result.get());
-                image_data.emplace_back(std::move(std::get<0>(tuple)));
-                return const_frame(tag, std::move(image_data), std::move(audio), desc, std::move(std::get<1>(tuple)));
+                auto tuple             = std::move(result.get());
+                auto image_data_future = std::move(std::get<0>(tuple));
+                auto image_buffer_providers = std::move(std::get<2>(tuple));
+                auto image_data_provider = [image_data_future]() mutable {
+                    std::vector<array<const uint8_t>> image_data;
+                    image_data.emplace_back(image_data_future.get());
+                    return image_data;
+                };
+
+                return const_frame(tag,
+                                   std::move(image_data_provider),
+                                   std::move(audio),
+                                   desc,
+                                   std::move(std::get<1>(tuple)),
+                                   std::move(image_buffer_providers));
             }));
 
         if (buffer_.size() <= format_desc.field_count) {

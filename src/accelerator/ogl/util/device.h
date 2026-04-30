@@ -25,6 +25,8 @@
 #include <common/array.h>
 #include <common/bit_depth.h>
 
+#include <core/frame/pixel_format.h>
+
 #include <functional>
 #include <future>
 
@@ -52,6 +54,9 @@ class device final
     std::future<std::shared_ptr<class texture>>
     copy_async(const array<const uint8_t>& source, int width, int height, int stride, common::bit_depth depth);
     std::future<array<const uint8_t>> copy_async(const std::shared_ptr<class texture>& source);
+    std::future<array<const uint8_t>> copy_uyva_async(const std::shared_ptr<class texture>& source);
+    std::future<array<const uint8_t>>
+    copy_v210_async(const std::shared_ptr<class texture>& source, core::color_space color_space);
 
 #ifdef WIN32
     std::shared_ptr<void> d3d_interop() const;

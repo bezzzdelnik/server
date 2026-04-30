@@ -46,6 +46,7 @@
 #include <GL/glew.h>
 
 #include <any>
+#include <map>
 #include <vector>
 
 namespace caspar { namespace accelerator { namespace ogl {
@@ -88,14 +89,20 @@ class image_renderer
     {
     }
 
-    std::future<std::tuple<array<const std::uint8_t>, std::shared_ptr<core::texture>>>
+    std::future<std::tuple<std::shared_future<array<const std::uint8_t>>,
+                           std::shared_ptr<core::texture>,
+                           std::map<core::frame_buffer_format, core::const_frame::image_buffer_provider_t>>>
     operator()(std::vector<layer> layers, const core::video_format_desc& format_desc)
     {
         if (layers.empty()) { // Bypass GPU with empty frame.
             static const std::vector<uint8_t, boost::alignment::aligned_allocator<uint8_t, 32>> buffer(max_frame_size_,
                                                                                                        0);
-            return make_ready_future<std::tuple<array<const std::uint8_t>, std::shared_ptr<core::texture>>>(
-                {array<const std::uint8_t>(buffer.data(), format_desc.size, true), nullptr});
+            auto image_data = make_ready_future(array<const std::uint8_t>(buffer.data(), format_desc.size, true)).share();
+            return make_ready_future<std::tuple<std::shared_future<array<const std::uint8_t>>,
+                                                std::shared_ptr<core::texture>,
+                                                std::map<core::frame_buffer_format,
+                                                         core::const_frame::image_buffer_provider_t>>>(
+                {std::move(image_data), nullptr, {}});
         }
 
         auto f = std::move(ogl_->dispatch_async(
@@ -103,14 +110,43 @@ class image_renderer
                 -> std::tuple<std::future<array<const std::uint8_t>>, std::shared_ptr<core::texture>> {
                 auto target_texture = ogl_->create_texture(format_desc.width, format_desc.height, 4, depth_);
                 draw(target_texture, std::move(layers), format_desc);
-                return {ogl_->copy_async(target_texture), target_texture};
+                auto readback = std::async(std::launch::deferred, [ogl = ogl_, target_texture] {
+                    return ogl->copy_async(target_texture).get();
+                });
+                return {std::move(readback), target_texture};
             }));
 
         return std::async(
             std::launch::deferred,
-            [f = std::move(f)]() mutable -> std::tuple<array<const std::uint8_t>, std::shared_ptr<core::texture>> {
+            [f = std::move(f), ogl = ogl_]() mutable
+                -> std::tuple<std::shared_future<array<const std::uint8_t>>,
+                              std::shared_ptr<core::texture>,
+                              std::map<core::frame_buffer_format, core::const_frame::image_buffer_provider_t>> {
                 auto tuple = std::move(f.get());
-                return {std::move(std::get<0>(tuple).get()), std::move(std::get<1>(tuple))};
+                auto core_texture = std::move(std::get<1>(tuple));
+                std::map<core::frame_buffer_format, core::const_frame::image_buffer_provider_t> image_buffer_providers;
+
+                auto ogl_texture = std::dynamic_pointer_cast<texture>(core_texture);
+                if (ogl_texture && ogl_texture->depth() == common::bit_depth::bit8 && ogl_texture->stride() == 4 &&
+                    ogl_texture->width() % 4 == 0) {
+                    image_buffer_providers.emplace(core::frame_buffer_format::uyva, [ogl, ogl_texture] {
+                        return ogl->copy_uyva_async(ogl_texture).get();
+                    });
+                }
+                if (ogl_texture && (ogl_texture->depth() == common::bit_depth::bit8 ||
+                                    ogl_texture->depth() == common::bit_depth::bit16) &&
+                    ogl_texture->stride() == 4) {
+                    image_buffer_providers.emplace(core::frame_buffer_format::v210_bt709, [ogl, ogl_texture] {
+                        return ogl->copy_v210_async(ogl_texture, core::color_space::bt709).get();
+                    });
+                    image_buffer_providers.emplace(core::frame_buffer_format::v210_bt2020, [ogl, ogl_texture] {
+                        return ogl->copy_v210_async(ogl_texture, core::color_space::bt2020).get();
+                    });
+                }
+
+                return {std::move(std::get<0>(tuple)).share(),
+                        std::move(core_texture),
+                        std::move(image_buffer_providers)};
             });
     }
 
@@ -330,7 +366,9 @@ struct image_mixer::impl
         layer_stack_.resize(transform_stack_.back().image_transform.layer_depth);
     }
 
-    std::future<std::tuple<array<const std::uint8_t>, std::shared_ptr<core::texture>>>
+    std::future<std::tuple<std::shared_future<array<const std::uint8_t>>,
+                           std::shared_ptr<core::texture>,
+                           std::map<core::frame_buffer_format, core::const_frame::image_buffer_provider_t>>>
     render(const core::video_format_desc& format_desc)
     {
         return renderer_(std::move(layers_), format_desc);
@@ -427,7 +465,9 @@ void image_mixer::push(const core::frame_transform& transform) { impl_->push(tra
 void image_mixer::visit(const core::const_frame& frame) { impl_->visit(frame); }
 void image_mixer::pop() { impl_->pop(); }
 void image_mixer::update_aspect_ratio(double aspect_ratio) { impl_->update_aspect_ratio(aspect_ratio); }
-std::future<std::tuple<array<const std::uint8_t>, std::shared_ptr<core::texture>>>
+std::future<std::tuple<std::shared_future<array<const std::uint8_t>>,
+                       std::shared_ptr<core::texture>,
+                       std::map<core::frame_buffer_format, core::const_frame::image_buffer_provider_t>>>
 image_mixer::render(const core::video_format_desc& format_desc)
 {
     return impl_->render(format_desc);
