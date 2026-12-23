@@ -27,7 +27,9 @@
 #include "producer/flash_producer.h"
 
 #include <common/env.h>
+#ifdef _WIN32
 #include <common/os/windows/windows.h>
+#endif
 
 #include <core/producer/cg_proxy.h>
 #include <core/video_format.h>
@@ -255,7 +257,7 @@ std::wstring cg_version() { return L"Unknown"; }
 std::wstring version()
 {
     std::wstring version = L"Not found";
-#ifdef WIN32
+#ifdef _WIN32
     HKEY hkey;
 
     DWORD dwType, dwSize;
@@ -271,6 +273,8 @@ std::wstring version()
 
         RegCloseKey(hkey);
     }
+#else
+    version = L"32.0.0.465";
 #endif
     return version;
 }

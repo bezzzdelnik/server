@@ -92,6 +92,8 @@ If all goes to plan, a folder called 'staging' has been created with everything 
 
 -DENABLE_HTML=OFF - useful if you lack CEF, and would like to build without that module.
 
+-DENABLE_FLASH=OFF - (Linux only, default ON) disable the Flash template module. Linux Flash support needs Adobe Flash Player NPAPI 32.0.0.465, GTK2, X11 and the files in `third_party/adobe-flash-linux`. See [LINUX_FLASH.md](./LINUX_FLASH.md).
+
 -DUSE_STATIC_BOOST=ON - (Linux only, default OFF) statically link against Boost.
 
 -DUSE_SYSTEM_CEF=OFF - (Linux only, default ON) use the version of CEF from your OS. This expects to be using builds from https://launchpad.net/~casparcg/+archive/ubuntu/ppa

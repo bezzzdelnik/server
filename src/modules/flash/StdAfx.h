@@ -20,6 +20,7 @@
  */
 
 #ifdef __cplusplus
+#ifdef _WIN32
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 
@@ -27,6 +28,7 @@
 
 #if defined _DEBUG && defined _MSC_VER
 #include <crtdbg.h>
+#endif
 #endif
 
 #include <algorithm>
@@ -55,5 +57,7 @@
 #include <common/except.h>
 #include <common/log.h>
 #endif
+#ifdef _WIN32
 #include <rpc.h>
 #include <rpcndr.h>
+#endif

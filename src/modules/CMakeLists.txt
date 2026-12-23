@@ -16,5 +16,7 @@ endif ()
 if (MSVC)
 	add_subdirectory(flash)
 	add_subdirectory(bluefish)
+elseif (UNIX AND NOT APPLE AND ENABLE_FLASH)
+	add_subdirectory(flash)
 endif()
 

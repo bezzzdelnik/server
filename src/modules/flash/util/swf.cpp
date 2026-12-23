@@ -37,7 +37,11 @@ swf_t::header_t::header_t(const std::wstring& filename)
 {
     auto stream = std::fstream();
     stream.exceptions(std::ifstream::failbit | std::ifstream::badbit);
+#ifdef _WIN32
     stream.open(filename, std::ios::in | std::ios::binary);
+#else
+    stream.open(u8(filename), std::ios::in | std::ios::binary);
+#endif
     stream.read(reinterpret_cast<char*>(this), 8);
 
     const std::array<std::uint8_t, 3> s1 = {'F', 'W', 'S'};
@@ -102,7 +106,11 @@ swf_t::swf_t(const std::wstring& filename)
 {
     auto stream = std::fstream();
     stream.exceptions(std::ifstream::failbit | std::ifstream::badbit);
+#ifdef _WIN32
     stream.open(filename, std::ios::in | std::ios::binary);
+#else
+    stream.open(u8(filename), std::ios::in | std::ios::binary);
+#endif
     stream.seekg(8, std::fstream::beg);
 
     this->data.resize(this->header.file_length - 8);
