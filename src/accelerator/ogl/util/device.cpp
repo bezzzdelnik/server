@@ -48,7 +48,9 @@
 #include <tbb/concurrent_unordered_map.h>
 
 #include <array>
+#include <cstdlib>
 #include <future>
+#include <new>
 #include <thread>
 
 namespace caspar { namespace accelerator { namespace ogl {
@@ -268,9 +270,6 @@ struct device::impl : public std::enable_shared_from_this<impl>
     std::future<array<const uint8_t>> copy_async(const std::shared_ptr<texture>& source)
     {
         return spawn_async([=, this](yield_context yield) {
-            auto buf = create_buffer(source->size(), false);
-            source->copy_to(*buf);
-
             auto fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
 
             GL(glFlush());
@@ -289,9 +288,13 @@ struct device::impl : public std::enable_shared_from_this<impl>
 
             glDeleteSync(fence);
 
-            auto ptr  = reinterpret_cast<uint8_t*>(buf->data());
-            auto size = buf->size();
-            return array<const uint8_t>(ptr, size, std::move(buf));
+            auto size    = static_cast<std::size_t>(source->size());
+            auto storage = std::shared_ptr<void>(std::malloc(size), std::free);
+            if (!storage) {
+                throw std::bad_alloc();
+            }
+            source->copy_to(storage.get());
+            return array<const uint8_t>(reinterpret_cast<uint8_t*>(storage.get()), size, std::move(storage));
         });
     }
 

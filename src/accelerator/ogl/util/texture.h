@@ -43,6 +43,7 @@ class texture final : public core::texture
 #endif
     void copy_from(class buffer& source);
     void copy_to(class buffer& dest);
+    void copy_to(void* dest);
 
     void attach();
     void clear();
