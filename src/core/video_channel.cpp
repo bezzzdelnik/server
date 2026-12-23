@@ -41,7 +41,10 @@
 #include <core/diagnostics/call_context.h>
 #include <core/mixer/image/image_mixer.h>
 
+#include <condition_variable>
+#include <future>
 #include <mutex>
+#include <queue>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -52,7 +55,8 @@ bool operator<(const route_id& a, const route_id& b) { return a.mode + (a.index 
 
 struct video_channel::impl final
 {
-    monitor::state state_;
+    monitor::state     state_;
+    mutable std::mutex state_mutex_;
 
     const channel_info channel_info_;
 
@@ -68,6 +72,21 @@ struct video_channel::impl final
     std::shared_ptr<core::stage> stage_;
 
     uint64_t frame_counter_ = 0;
+
+    struct host_job
+    {
+        const_frame                            frame;
+        const_frame                            frame2;
+        std::future<array<const std::uint8_t>> host;
+        std::future<array<const std::uint8_t>> host2;
+    };
+
+    std::mutex              host_mutex_;
+    std::condition_variable host_cond_;
+    std::queue<host_job>    host_queue_;
+    std::atomic<bool>       host_abort_{false};
+    int                     host_pending_ = 0;
+    std::thread             host_thread_;
 
     std::function<void(core::monitor::state)> tick_;
 
@@ -119,6 +138,36 @@ struct video_channel::impl final
         graph_->set_text(print());
         caspar::diagnostics::register_graph(graph_);
 
+        host_thread_ = std::thread([this] {
+            set_thread_name(L"channel-host-" + std::to_wstring(channel_info_.index));
+            while (!host_abort_) {
+                host_job job;
+                {
+                    std::unique_lock<std::mutex> lock(host_mutex_);
+                    host_cond_.wait(lock, [&] { return host_abort_ || !host_queue_.empty(); });
+                    if (host_abort_ && host_queue_.empty()) {
+                        break;
+                    }
+                    job = std::move(host_queue_.front());
+                    host_queue_.pop();
+                }
+
+                try {
+                    auto frame  = mixer::attach_host_bytes(std::move(job.frame), job.host.get());
+                    auto frame2 = mixer::attach_host_bytes(std::move(job.frame2), job.host2.get());
+                    output_.deliver_host_frames(frame, frame2);
+                } catch (...) {
+                    CASPAR_LOG_CURRENT_EXCEPTION();
+                }
+
+                {
+                    std::lock_guard<std::mutex> lock(host_mutex_);
+                    --host_pending_;
+                }
+                host_cond_.notify_all();
+            }
+        });
+
         CASPAR_LOG(info) << print() << " Successfully Initialized.";
 
         thread_ = std::thread([this] {
@@ -155,22 +204,52 @@ struct video_channel::impl final
                     graph_->set_value("produce-time", produce_timer.elapsed() * stage_frames.format_desc.hz * 0.5);
 
                     // This is a little race prone, but at worst a new consumer will start with a frame of black
-                    bool has_consumers = output_.consumer_count() > 0;
+                    bool has_consumers   = output_.consumer_count() > 0;
+                    bool need_host_frame = output_.needs_host_frame();
 
                     // Mix
                     caspar::timer mix_timer;
-                    auto          mixed_frame =
-                        has_consumers ? mixer_(stage_frames.frames, stage_frames.format_desc, stage_frames.nb_samples)
-                                               : const_frame{};
-                    auto mixed_frame2 =
-                        has_consumers && stage_frames.format_desc.field_count == 2
-                            ? mixer_(stage_frames.frames2, stage_frames.format_desc, stage_frames.nb_samples)
-                            : const_frame{};
+                    auto          mixed_frame  = has_consumers ? mixer_(stage_frames.frames,
+                                                              stage_frames.format_desc,
+                                                              stage_frames.nb_samples,
+                                                              need_host_frame)
+                                                               : const_frame{};
+                    auto          mixed_frame2 = has_consumers && stage_frames.format_desc.field_count == 2
+                                                     ? mixer_(stage_frames.frames2,
+                                                     stage_frames.format_desc,
+                                                     stage_frames.nb_samples,
+                                                     need_host_frame)
+                                                     : const_frame{};
                     graph_->set_value("mix-time", mix_timer.elapsed() * stage_frames.format_desc.hz * 0.5);
 
                     // Consume
                     caspar::timer consume_timer;
-                    output_(mixed_frame, mixed_frame2, stage_frames.format_desc);
+                    // Screen and system-audio get the current frame immediately.
+                    output_.begin_frame(mixed_frame, mixed_frame2, stage_frames.format_desc);
+                    if (mixed_frame) {
+                        host_job job;
+                        job.frame  = mixed_frame;
+                        job.frame2 = mixed_frame2;
+                        job.host   = mixer_.take_host_future();
+                        job.host2  = mixer_.take_host_future();
+                        if (need_host_frame) {
+                            const bool wait_for_host = output_.host_consumer_needs_sync();
+                            {
+                                std::lock_guard<std::mutex> lock(host_mutex_);
+                                host_queue_.push(std::move(job));
+                                ++host_pending_;
+                            }
+                            host_cond_.notify_one();
+                            if (wait_for_host) {
+                                std::unique_lock<std::mutex> lock(host_mutex_);
+                                host_cond_.wait(lock, [&] { return host_pending_ == 0; });
+                            }
+                        } else {
+                            job.host.get();
+                            job.host2.get();
+                        }
+                    }
+                    output_.finish_frame();
                     graph_->set_value("consume-time", consume_timer.elapsed() * stage_frames.format_desc.hz * 0.5);
 
                     graph_->set_value("frame-time", frame_timer.elapsed() * stage_frames.format_desc.hz * 0.5);
@@ -183,10 +262,13 @@ struct video_channel::impl final
                                                 stage_frames.format_desc.field_count,
                                             stage_frames.format_desc.framerate.denominator()};
                     state["format"]      = stage_frames.format_desc.name;
-                    state_               = state;
+                    {
+                        std::lock_guard<std::mutex> lock(state_mutex_);
+                        state_ = state;
+                    }
 
                     caspar::timer osc_timer;
-                    tick_(state_);
+                    tick_(state);
                     graph_->set_value("osc-time", osc_timer.elapsed() * stage_frames.format_desc.hz * 0.5);
                 } catch (...) {
                     CASPAR_LOG_CURRENT_EXCEPTION();
@@ -200,6 +282,11 @@ struct video_channel::impl final
         CASPAR_LOG(info) << print() << " Uninitializing.";
         abort_request_ = true;
         thread_.join();
+        host_abort_ = true;
+        host_cond_.notify_all();
+        if (host_thread_.joinable()) {
+            host_thread_.join();
+        }
     }
 
     std::shared_ptr<core::route> route(int index = -1, route_mode mode = route_mode::foreground)
@@ -258,7 +345,11 @@ output&                             video_channel::output() { return impl_->outp
 spl::shared_ptr<frame_factory>      video_channel::frame_factory() { return impl_->image_mixer_; }
 int                                 video_channel::index() const { return impl_->index(); }
 channel_info         video_channel::get_consumer_channel_info() const { return impl_->get_consumer_channel_info(); };
-core::monitor::state video_channel::state() const { return impl_->state_; }
+core::monitor::state video_channel::state() const
+{
+    std::lock_guard<std::mutex> lock(impl_->state_mutex_);
+    return impl_->state_;
+}
 
 std::shared_ptr<route> video_channel::route(int index, route_mode mode) { return impl_->route(index, mode); }
 

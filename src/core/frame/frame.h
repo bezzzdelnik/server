@@ -6,7 +6,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <map>
 #include <memory>
 #include <vector>
 
@@ -18,14 +17,6 @@ class texture
     virtual ~texture() {}
     virtual void bind(int index) = 0;
     virtual void unbind()        = 0;
-};
-
-enum class frame_buffer_format
-{
-    bgra,
-    uyva,
-    v210_bt709,
-    v210_bt2020,
 };
 
 class mutable_frame final
@@ -75,21 +66,12 @@ class mutable_frame final
 class const_frame final
 {
   public:
-    using image_data_provider_t = std::function<std::vector<array<const std::uint8_t>>()>;
-    using image_buffer_provider_t = std::function<array<const std::uint8_t>()>;
-
     const_frame();
     explicit const_frame(const void*                            tag,
                          std::vector<array<const std::uint8_t>> image_data,
                          array<const std::int32_t>              audio_data,
                          const struct pixel_format_desc&        desc,
                          std::shared_ptr<core::texture>         texture = nullptr);
-    explicit const_frame(const void*                     tag,
-                         image_data_provider_t           image_data_provider,
-                         array<const std::int32_t>       audio_data,
-                         const struct pixel_format_desc& desc,
-                         std::shared_ptr<core::texture>  texture = nullptr,
-                         std::map<frame_buffer_format, image_buffer_provider_t> image_buffer_providers = {});
     const_frame(const const_frame& other);
     const_frame(mutable_frame&& other);
 
@@ -100,7 +82,6 @@ class const_frame final
     const struct pixel_format_desc& pixel_format_desc() const;
 
     const array<const std::uint8_t>& image_data(std::size_t index) const;
-    const array<const std::uint8_t>& image_data(frame_buffer_format format) const;
 
     const array<const std::int32_t>& audio_data() const;
 

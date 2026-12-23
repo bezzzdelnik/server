@@ -157,6 +157,11 @@ void set_keyer(const com_iface_ptr<IDeckLinkProfileAttributes>& attributes,
                BMDPixelFormat                                   pixel_format,
                const std::wstring&                              print)
 {
+    if (keyer == configuration::keyer_t::disabled_keyer) {
+        CASPAR_LOG(info) << print << L" Keyer disabled.";
+        return;
+    }
+
     if (keyer == configuration::keyer_t::internal_keyer || keyer == configuration::keyer_t::external_keyer) {
         BMDDisplayMode actualMode = bmdModeUnknown;
         BOOL           supported  = FALSE;
@@ -1124,6 +1129,12 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
 
     bool call(const std::vector<std::wstring>& params)
     {
+        if (!vanc_) {
+            CASPAR_LOG(warning) << print() << L" VANC is not enabled, ignoring: "
+                                << (params.empty() ? L"N/A" : params[0]);
+            return false;
+        }
+
         try {
             bool result = vanc_->try_push_data(params);
             if (!result) {
@@ -1150,8 +1161,6 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
 
         return buffer.str();
     }
-
-    [[nodiscard]] core::monitor::state frame_path_state() const { return format_strategy_->state(); }
 };
 
 struct decklink_consumer_proxy : public core::frame_consumer
@@ -1210,14 +1219,7 @@ struct decklink_consumer_proxy : public core::frame_consumer
 
     [[nodiscard]] bool has_synchronization_clock() const override { return true; }
 
-    [[nodiscard]] core::monitor::state state() const override
-    {
-        auto state = get_state_for_config(config_, format_desc_);
-        if (consumer_) {
-            state["decklink/frame-path"] = consumer_->frame_path_state();
-        }
-        return state;
-    }
+    [[nodiscard]] core::monitor::state state() const override { return get_state_for_config(config_, format_desc_); }
 };
 
 spl::shared_ptr<core::frame_consumer> create_consumer(const std::vector<std::wstring>&     params,

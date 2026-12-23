@@ -32,6 +32,7 @@
 #include <common/memory.h>
 #include <common/param.h>
 #include <common/timer.h>
+#include <common/timespan.h>
 #include <common/utf.h>
 
 #include <core/consumer/channel_info.h>
@@ -46,6 +47,7 @@
 
 #include <tbb/concurrent_queue.h>
 
+#include <algorithm>
 #include <thread>
 #include <tuple> // std::ignore
 #include <utility>
@@ -65,7 +67,8 @@ namespace caspar { namespace screen {
 
 std::unique_ptr<accelerator::ogl::shader> get_shader()
 {
-    return std::make_unique<accelerator::ogl::shader>(std::string(vertex_shader), std::string(fragment_shader));
+    return std::make_unique<accelerator::ogl::shader>(std::string(reinterpret_cast<const char*>(vertex_shader)),
+                                                      std::string(reinterpret_cast<const char*>(fragment_shader)));
 }
 
 enum class stretch
@@ -109,7 +112,9 @@ struct configuration
     bool            always_on_top = false;
     colour_spaces   colour_space  = colour_spaces::RGB;
     bool            high_bitdepth = false;
-    bool            gpu_texture   = false;
+    bool            gpu_texture   = true;
+
+    timespan        delay;
 };
 
 struct frame
@@ -194,7 +199,13 @@ struct screen_consumer
             }
         }
 
-        frame_buffer_.set_capacity(1);
+        auto delay_frames = config_.delay.in_frames(format_desc_.fps);
+        delay_frames = std::clamp<int>(delay_frames, 0, format_desc_.fps);
+        CASPAR_LOG(info) << print() << " Latency: " << delay_frames << " frames";
+
+        // Interlaced ticks deliver two fields at once; keep both in the queue.
+        frame_buffer_.set_capacity(delay_frames + std::max(1, format_desc_.field_count));
+        while (delay_frames--) frame_buffer_.push(core::const_frame{});
 
         graph_->set_color("tick-time", diagnostics::color(0.0f, 0.6f, 0.9f));
         graph_->set_color("frame-time", diagnostics::color(0.1f, 1.0f, 0.1f));
@@ -445,7 +456,7 @@ struct screen_consumer
 
     std::future<bool> send(core::video_field field, const core::const_frame& frame)
     {
-        const int MAX_TRIES = 3;
+        const int MAX_TRIES = 8;
         int       count     = 0;
         while (count++ < MAX_TRIES && is_running_) {
             if (frame_buffer_.try_push(frame))
@@ -454,7 +465,7 @@ struct screen_consumer
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
 
-        if (count == MAX_TRIES) {
+        if (count >= MAX_TRIES) {
             graph_->set_tag(diagnostics::tag_severity::WARNING, "dropped-frame");
         }
 
@@ -761,6 +772,8 @@ struct screen_consumer_proxy : public core::frame_consumer
 
     bool has_synchronization_clock() const override { return false; }
 
+    bool needs_host_frame() const override { return !config_.gpu_texture; }
+
     int index() const override { return 600 + (config_.key_only ? 10 : 0) + config_.screen_index; }
 
     core::monitor::state state() const override
@@ -795,7 +808,10 @@ spl::shared_ptr<core::frame_consumer> create_consumer(const std::vector<std::wst
     }
 
     config.windowed    = !contains_param(L"FULLSCREEN", params);
-    config.gpu_texture = contains_param(L"GPU", params);
+    config.gpu_texture = !contains_param(L"CPU", params);
+    if (contains_param(L"GPU", params)) {
+        config.gpu_texture = true;
+    }
     config.key_only    = contains_param(L"KEY_ONLY", params);
     config.sbs_key     = contains_param(L"SBS_KEY", params);
     config.interactive = !contains_param(L"NON_INTERACTIVE", params);
@@ -821,6 +837,10 @@ spl::shared_ptr<core::frame_consumer> create_consumer(const std::vector<std::wst
     if (config.sbs_key && config.key_only) {
         CASPAR_LOG(warning) << L" Key-only not supported with configuration of side-by-side fill and key. Ignored.";
         config.key_only = false;
+    }
+
+    if (contains_param(L"DELAY", params)) {
+        config.delay = timespan{ u8(get_param(L"DELAY", params, L"")) };
     }
 
     return spl::make_shared<screen_consumer_proxy>(config);
@@ -892,6 +912,8 @@ create_preconfigured_consumer(const boost::property_tree::wptree&               
     } else if (aspect_str == L"4:3") {
         config.aspect = configuration::aspect_ratio::aspect_4_3;
     }
+
+    config.delay = timespan{ u8(ptree.get(L"delay", L"0")) };
 
     return spl::make_shared<screen_consumer_proxy>(config);
 }

@@ -29,8 +29,6 @@
 #include <tbb/parallel_for.h>
 #include <tbb/scalable_allocator.h>
 
-#include <atomic>
-
 namespace caspar { namespace decklink {
 
 std::shared_ptr<void> convert_to_key_only(const std::shared_ptr<void>& image_data, std::size_t byte_count)
@@ -46,9 +44,6 @@ class sdr_bgra_strategy
     : public format_strategy
     , std::enable_shared_from_this<sdr_bgra_strategy>
 {
-    mutable std::atomic<uint64_t> gpu_direct_frames_{0};
-    mutable std::atomic<uint64_t> cpu_fallback_frames_{0};
-
   public:
     sdr_bgra_strategy() = default;
 
@@ -67,21 +62,6 @@ class sdr_bgra_strategy
                                                  const core::const_frame&       frame2,
                                                  BMDFieldDominance              field_dominance) override
     {
-        if (field_dominance == bmdProgressiveFrame && !config.key_only && frame1 &&
-            channel_format_desc.format == decklink_format_desc.format && !config.has_subregion_geometry()) {
-            auto image_data = frame1.image_data(core::frame_buffer_format::bgra);
-            auto count = ++gpu_direct_frames_;
-            if (count == 1 || count % 300 == 0) {
-                CASPAR_LOG(trace) << L"decklink frame-path bgra gpu-direct frames: " << count;
-            }
-            return std::shared_ptr<void>(const_cast<std::uint8_t*>(image_data.data()),
-                                         [image_data](void*) mutable {});
-        }
-
-        auto fallback_count = ++cpu_fallback_frames_;
-        if (fallback_count == 1 || fallback_count % 300 == 0) {
-            CASPAR_LOG(trace) << L"decklink frame-path bgra cpu-fallback frames: " << fallback_count;
-        }
         std::shared_ptr<void> image_data = allocate_frame_data(decklink_format_desc);
 
         if (field_dominance != bmdProgressiveFrame) {
@@ -108,14 +88,6 @@ class sdr_bgra_strategy
         }
 
         return image_data;
-    }
-
-    core::monitor::state state() const override
-    {
-        core::monitor::state state;
-        state["gpu-direct-frames"]   = gpu_direct_frames_.load();
-        state["cpu-fallback-frames"] = cpu_fallback_frames_.load();
-        return state;
     }
 
   private:

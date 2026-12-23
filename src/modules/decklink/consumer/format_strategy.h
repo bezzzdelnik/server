@@ -28,7 +28,6 @@
 #include "../decklink_api.h"
 
 #include <core/frame/frame.h>
-#include <core/monitor/monitor.h>
 #include <core/video_format.h>
 
 #include <memory>
@@ -55,7 +54,6 @@ class format_strategy
                                                          const core::const_frame&       frame1,
                                                          const core::const_frame&       frame2,
                                                          BMDFieldDominance              field_dominance)       = 0;
-    virtual core::monitor::state state() const { return {}; }
 };
 
 spl::shared_ptr<format_strategy> create_sdr_bgra_strategy();

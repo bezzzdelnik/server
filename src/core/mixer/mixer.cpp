@@ -29,12 +29,14 @@
 #include "image/image_mixer.h"
 
 #include <common/diagnostics/graph.h>
+#include <common/future.h>
 
 #include <core/frame/draw_frame.h>
 #include <core/frame/frame_transform.h>
 #include <core/frame/pixel_format.h>
 #include <core/video_format.h>
 
+#include <future>
 #include <queue>
 #include <unordered_map>
 #include <vector>
@@ -47,8 +49,9 @@ struct mixer::impl
     int                                  channel_index_;
     spl::shared_ptr<diagnostics::graph>  graph_;
     audio_mixer                          audio_mixer_{graph_};
-    spl::shared_ptr<image_mixer>         image_mixer_;
-    std::queue<std::future<const_frame>> buffer_;
+    spl::shared_ptr<image_mixer>                  image_mixer_;
+    std::queue<std::future<const_frame>>          buffer_;
+    std::queue<std::future<array<const uint8_t>>> pending_host_;
 
     impl(const impl&)            = delete;
     impl& operator=(const impl&) = delete;
@@ -60,7 +63,10 @@ struct mixer::impl
     {
     }
 
-    const_frame operator()(std::vector<draw_frame> frames, const video_format_desc& format_desc, int nb_samples)
+    const_frame operator()(std::vector<draw_frame>  frames,
+                           const video_format_desc& format_desc,
+                           int                      nb_samples,
+                           bool                     need_host_frame)
     {
         image_mixer_->update_aspect_ratio(static_cast<double>(format_desc.square_width) /
                                           static_cast<double>(format_desc.square_height));
@@ -71,7 +77,7 @@ struct mixer::impl
             frame.accept(*image_mixer_);
         }
 
-        auto result = image_mixer_->render(format_desc);
+        auto result = image_mixer_->render(format_desc, need_host_frame);
         auto audio  = audio_mixer_(format_desc, nb_samples);
 
         state_["audio"] = audio_mixer_.state();
@@ -88,21 +94,10 @@ struct mixer::impl
              tag = this]() mutable {
                 auto desc = pixel_format_desc(pixel_format::bgra);
                 desc.planes.push_back(pixel_format_desc::plane(format_desc.width, format_desc.height, 4, depth));
-                auto tuple             = std::move(result.get());
-                auto image_data_future = std::move(std::get<0>(tuple));
-                auto image_buffer_providers = std::move(std::get<2>(tuple));
-                auto image_data_provider = [image_data_future]() mutable {
-                    std::vector<array<const uint8_t>> image_data;
-                    image_data.emplace_back(image_data_future.get());
-                    return image_data;
-                };
-
-                return const_frame(tag,
-                                   std::move(image_data_provider),
-                                   std::move(audio),
-                                   desc,
-                                   std::move(std::get<1>(tuple)),
-                                   std::move(image_buffer_providers));
+                std::vector<array<const uint8_t>> image_data;
+                auto                              tuple = std::move(result.get());
+                image_data.emplace_back(std::move(std::get<0>(tuple)));
+                return const_frame(tag, std::move(image_data), std::move(audio), desc, std::move(std::get<1>(tuple)));
             }));
 
         if (buffer_.size() <= format_desc.field_count) {
@@ -111,7 +106,28 @@ struct mixer::impl
 
         auto frame = std::move(buffer_.front().get());
         buffer_.pop();
+        pending_host_.push(image_mixer_->take_host_readback());
         return frame;
+    }
+
+    std::future<array<const std::uint8_t>> take_host_future()
+    {
+        if (pending_host_.empty()) {
+            return make_ready_future(array<const std::uint8_t>());
+        }
+
+        auto future = std::move(pending_host_.front());
+        pending_host_.pop();
+        return future;
+    }
+
+    const_frame complete_host_frame(const_frame frame)
+    {
+        if (!frame) {
+            return frame;
+        }
+
+        return mixer::attach_host_bytes(std::move(frame), take_host_future().get());
     }
 
     void set_master_volume(float volume) { audio_mixer_.set_master_volume(volume); }
@@ -125,9 +141,29 @@ mixer::mixer(int channel_index, spl::shared_ptr<diagnostics::graph> graph, spl::
 }
 void        mixer::set_master_volume(float volume) { impl_->set_master_volume(volume); }
 float       mixer::get_master_volume() { return impl_->get_master_volume(); }
-const_frame mixer::operator()(std::vector<draw_frame> frames, const video_format_desc& format_desc, int nb_samples)
+const_frame mixer::operator()(std::vector<draw_frame>  frames,
+                              const video_format_desc& format_desc,
+                              int                      nb_samples,
+                              bool                     need_host_frame)
 {
-    return (*impl_)(std::move(frames), format_desc, nb_samples);
+    return (*impl_)(std::move(frames), format_desc, nb_samples, need_host_frame);
+}
+const_frame mixer::complete_host_frame(const_frame frame) { return impl_->complete_host_frame(std::move(frame)); }
+std::future<array<const std::uint8_t>> mixer::take_host_future() { return impl_->take_host_future(); }
+const_frame mixer::attach_host_bytes(const_frame frame, array<const std::uint8_t> bytes)
+{
+    if (!frame) {
+        return frame;
+    }
+
+    if (frame.image_data(0).data() || !bytes.data()) {
+        return frame;
+    }
+
+    std::vector<array<const std::uint8_t>> image_data;
+    image_data.emplace_back(std::move(bytes));
+    return const_frame(
+        frame.stream_tag(), std::move(image_data), frame.audio_data(), frame.pixel_format_desc(), frame.texture());
 }
 mutable_frame mixer::create_frame(const void* tag, const pixel_format_desc& desc)
 {

@@ -46,7 +46,9 @@
 #include <GL/glew.h>
 
 #include <any>
-#include <map>
+#include <future>
+#include <mutex>
+#include <queue>
 #include <vector>
 
 namespace caspar { namespace accelerator { namespace ogl {
@@ -75,10 +77,11 @@ struct layer
 
 class image_renderer
 {
-    spl::shared_ptr<device> ogl_;
-    image_kernel            kernel_;
-    const size_t            max_frame_size_;
-    common::bit_depth       depth_;
+    spl::shared_ptr<device>                                          ogl_;
+    image_kernel                                                     kernel_;
+    const size_t                                                     max_frame_size_;
+    common::bit_depth                                                depth_;
+    std::queue<std::future<array<const std::uint8_t>>>               host_readbacks_;
 
   public:
     explicit image_renderer(const spl::shared_ptr<device>& ogl, const size_t max_frame_size, common::bit_depth depth)
@@ -89,65 +92,82 @@ class image_renderer
     {
     }
 
-    std::future<std::tuple<std::shared_future<array<const std::uint8_t>>,
-                           std::shared_ptr<core::texture>,
-                           std::map<core::frame_buffer_format, core::const_frame::image_buffer_provider_t>>>
-    operator()(std::vector<layer> layers, const core::video_format_desc& format_desc)
+    std::future<std::tuple<array<const std::uint8_t>, std::shared_ptr<core::texture>>>
+    operator()(std::vector<layer> layers, const core::video_format_desc& format_desc, bool need_host_frame)
     {
         if (layers.empty()) { // Bypass GPU with empty frame.
             static const std::vector<uint8_t, boost::alignment::aligned_allocator<uint8_t, 32>> buffer(max_frame_size_,
                                                                                                        0);
-            auto image_data = make_ready_future(array<const std::uint8_t>(buffer.data(), format_desc.size, true)).share();
-            return make_ready_future<std::tuple<std::shared_future<array<const std::uint8_t>>,
-                                                std::shared_ptr<core::texture>,
-                                                std::map<core::frame_buffer_format,
-                                                         core::const_frame::image_buffer_provider_t>>>(
-                {std::move(image_data), nullptr, {}});
+            host_readbacks_.push(make_ready_future(array<const std::uint8_t>()));
+            return make_ready_future<std::tuple<array<const std::uint8_t>, std::shared_ptr<core::texture>>>(
+                {array<const std::uint8_t>(buffer.data(), format_desc.size, true), nullptr});
         }
 
-        auto f = std::move(ogl_->dispatch_async(
-            [this, format_desc, layers = std::move(layers)]() mutable
-                -> std::tuple<std::future<array<const std::uint8_t>>, std::shared_ptr<core::texture>> {
+        struct gpu_job
+        {
+            std::future<
+                std::tuple<std::future<void>, std::future<array<const std::uint8_t>>, std::shared_ptr<core::texture>>>
+                                                   dispatch;
+            std::future<void>                      ready;
+            std::future<array<const std::uint8_t>> host;
+            std::shared_ptr<core::texture>         texture;
+            std::once_flag                         resolved;
+
+            void resolve()
+            {
+                std::call_once(resolved, [this] {
+                    auto tuple = dispatch.get();
+                    ready      = std::move(std::get<0>(tuple));
+                    host       = std::move(std::get<1>(tuple));
+                    texture    = std::move(std::get<2>(tuple));
+                });
+            }
+        };
+
+        auto job      = std::make_shared<gpu_job>();
+        job->dispatch = ogl_->dispatch_async(
+            [this, format_desc, need_host_frame, layers = std::move(layers)]() mutable
+            -> std::tuple<std::future<void>, std::future<array<const std::uint8_t>>, std::shared_ptr<core::texture>> {
                 auto target_texture = ogl_->create_texture(format_desc.width, format_desc.height, 4, depth_);
                 draw(target_texture, std::move(layers), format_desc);
-                auto readback = std::async(std::launch::deferred, [ogl = ogl_, target_texture] {
-                    return ogl->copy_async(target_texture).get();
-                });
-                return {std::move(readback), target_texture};
-            }));
+
+                // Read back from a clone so the screen consumer can keep sampling
+                // the mixed texture while NDI/DeckLink pull host pixels.
+                auto host_texture = target_texture;
+                if (need_host_frame) {
+                    host_texture = ogl_->create_texture(format_desc.width, format_desc.height, 4, depth_);
+                    host_texture->copy_from(*target_texture);
+                }
+
+                auto ready = ogl_->sync_async();
+                auto host  = need_host_frame ? ogl_->copy_async(host_texture)
+                                             : make_ready_future(array<const std::uint8_t>());
+                return {std::move(ready), std::move(host), target_texture};
+            });
+
+        host_readbacks_.push(std::async(std::launch::deferred, [job]() mutable {
+            job->resolve();
+            return job->host.get();
+        }));
 
         return std::async(
             std::launch::deferred,
-            [f = std::move(f), ogl = ogl_]() mutable
-                -> std::tuple<std::shared_future<array<const std::uint8_t>>,
-                              std::shared_ptr<core::texture>,
-                              std::map<core::frame_buffer_format, core::const_frame::image_buffer_provider_t>> {
-                auto tuple = std::move(f.get());
-                auto core_texture = std::move(std::get<1>(tuple));
-                std::map<core::frame_buffer_format, core::const_frame::image_buffer_provider_t> image_buffer_providers;
-
-                auto ogl_texture = std::dynamic_pointer_cast<texture>(core_texture);
-                if (ogl_texture && ogl_texture->depth() == common::bit_depth::bit8 && ogl_texture->stride() == 4 &&
-                    ogl_texture->width() % 4 == 0) {
-                    image_buffer_providers.emplace(core::frame_buffer_format::uyva, [ogl, ogl_texture] {
-                        return ogl->copy_uyva_async(ogl_texture).get();
-                    });
-                }
-                if (ogl_texture && (ogl_texture->depth() == common::bit_depth::bit8 ||
-                                    ogl_texture->depth() == common::bit_depth::bit16) &&
-                    ogl_texture->stride() == 4) {
-                    image_buffer_providers.emplace(core::frame_buffer_format::v210_bt709, [ogl, ogl_texture] {
-                        return ogl->copy_v210_async(ogl_texture, core::color_space::bt709).get();
-                    });
-                    image_buffer_providers.emplace(core::frame_buffer_format::v210_bt2020, [ogl, ogl_texture] {
-                        return ogl->copy_v210_async(ogl_texture, core::color_space::bt2020).get();
-                    });
-                }
-
-                return {std::move(std::get<0>(tuple)).share(),
-                        std::move(core_texture),
-                        std::move(image_buffer_providers)};
+            [job]() mutable -> std::tuple<array<const std::uint8_t>, std::shared_ptr<core::texture>> {
+                job->resolve();
+                job->ready.get();
+                return {array<const std::uint8_t>(), job->texture};
             });
+    }
+
+    std::future<array<const std::uint8_t>> take_host_readback()
+    {
+        if (host_readbacks_.empty()) {
+            return make_ready_future(array<const std::uint8_t>());
+        }
+
+        auto future = std::move(host_readbacks_.front());
+        host_readbacks_.pop();
+        return future;
     }
 
     common::bit_depth depth() const { return depth_; }
@@ -366,13 +386,13 @@ struct image_mixer::impl
         layer_stack_.resize(transform_stack_.back().image_transform.layer_depth);
     }
 
-    std::future<std::tuple<std::shared_future<array<const std::uint8_t>>,
-                           std::shared_ptr<core::texture>,
-                           std::map<core::frame_buffer_format, core::const_frame::image_buffer_provider_t>>>
-    render(const core::video_format_desc& format_desc)
+    std::future<std::tuple<array<const std::uint8_t>, std::shared_ptr<core::texture>>>
+    render(const core::video_format_desc& format_desc, bool need_host_frame)
     {
-        return renderer_(std::move(layers_), format_desc);
+        return renderer_(std::move(layers_), format_desc, need_host_frame);
     }
+
+    std::future<array<const std::uint8_t>> take_host_readback() { return renderer_.take_host_readback(); }
 
     core::mutable_frame create_frame(const void* tag, const core::pixel_format_desc& desc) override
     {
@@ -465,13 +485,12 @@ void image_mixer::push(const core::frame_transform& transform) { impl_->push(tra
 void image_mixer::visit(const core::const_frame& frame) { impl_->visit(frame); }
 void image_mixer::pop() { impl_->pop(); }
 void image_mixer::update_aspect_ratio(double aspect_ratio) { impl_->update_aspect_ratio(aspect_ratio); }
-std::future<std::tuple<std::shared_future<array<const std::uint8_t>>,
-                       std::shared_ptr<core::texture>,
-                       std::map<core::frame_buffer_format, core::const_frame::image_buffer_provider_t>>>
-image_mixer::render(const core::video_format_desc& format_desc)
+std::future<std::tuple<array<const std::uint8_t>, std::shared_ptr<core::texture>>>
+image_mixer::render(const core::video_format_desc& format_desc, bool need_host_frame)
 {
-    return impl_->render(format_desc);
+    return impl_->render(format_desc, need_host_frame);
 }
+std::future<array<const std::uint8_t>> image_mixer::take_host_readback() { return impl_->take_host_readback(); }
 core::mutable_frame image_mixer::create_frame(const void* tag, const core::pixel_format_desc& desc)
 {
     return impl_->create_frame(tag, desc);

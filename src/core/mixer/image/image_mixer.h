@@ -28,7 +28,6 @@
 
 #include <cstdint>
 #include <future>
-#include <map>
 
 namespace caspar { namespace core {
 
@@ -49,10 +48,19 @@ class image_mixer
 
     virtual void update_aspect_ratio(double aspect_ratio) = 0;
 
-    virtual std::future<std::tuple<std::shared_future<array<const std::uint8_t>>,
-                                   std::shared_ptr<texture>,
-                                   std::map<frame_buffer_format, const_frame::image_buffer_provider_t>>>
-    render(const struct video_format_desc& format_desc) = 0;
+    virtual std::future<std::tuple<array<const std::uint8_t>, std::shared_ptr<texture>>>
+    render(const struct video_format_desc& format_desc, bool need_host_frame) = 0;
+
+    // Host readback for the render() call that produced the frame currently being
+    // completed. OpenGL returns the GPU texture immediately and finishes the
+    // GPU->host copy later; other backends leave the bytes on the frame and
+    // return an empty future.
+    virtual std::future<array<const std::uint8_t>> take_host_readback()
+    {
+        std::promise<array<const std::uint8_t>> promise;
+        promise.set_value(array<const std::uint8_t>());
+        return promise.get_future();
+    }
 
     class mutable_frame create_frame(const void* tag, const struct pixel_format_desc& desc) override = 0;
     class mutable_frame create_frame(const void*                     video_stream_tag,

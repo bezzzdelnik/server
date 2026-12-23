@@ -28,8 +28,6 @@
 
 #include <cstdint>
 #include <functional>
-#include <map>
-#include <mutex>
 #include <vector>
 
 namespace caspar { namespace core {
@@ -92,18 +90,13 @@ frame_geometry&            mutable_frame::geometry() { return impl_->geometry_; 
 
 struct const_frame::impl
 {
-    mutable std::vector<array<const std::uint8_t>> image_data_;
-    array<const std::int32_t>                       audio_data_;
-    core::pixel_format_desc                         desc_ = core::pixel_format_desc(pixel_format::invalid);
-    const void*                                     tag_;
-    frame_geometry                                  geometry_ = frame_geometry::get_default();
-    std::any                                        opaque_;
-    std::shared_ptr<core::texture>                  texture_;
-    mutable const_frame::image_data_provider_t      image_data_provider_;
-    mutable std::once_flag                          image_data_once_;
-    mutable std::map<frame_buffer_format, array<const std::uint8_t>> image_buffers_;
-    mutable std::map<frame_buffer_format, const_frame::image_buffer_provider_t> image_buffer_providers_;
-    mutable std::mutex image_buffers_mutex_;
+    std::vector<array<const std::uint8_t>> image_data_;
+    array<const std::int32_t>              audio_data_;
+    core::pixel_format_desc                desc_ = core::pixel_format_desc(pixel_format::invalid);
+    const void*                            tag_;
+    frame_geometry                         geometry_ = frame_geometry::get_default();
+    std::any                               opaque_;
+    std::shared_ptr<core::texture>         texture_;
 
     impl(const void*                            tag,
          std::vector<array<const std::uint8_t>> image_data,
@@ -117,24 +110,6 @@ struct const_frame::impl
         , texture_(texture)
     {
         if (desc_.planes.size() != image_data_.size()) {
-            CASPAR_THROW_EXCEPTION(invalid_argument());
-        }
-    }
-
-    impl(const void*                       tag,
-         const_frame::image_data_provider_t image_data_provider,
-         array<const std::int32_t>         audio_data,
-         const core::pixel_format_desc&    desc,
-         std::shared_ptr<core::texture>    texture,
-         std::map<frame_buffer_format, const_frame::image_buffer_provider_t> image_buffer_providers)
-        : audio_data_(std::move(audio_data))
-        , desc_(desc)
-        , tag_(tag)
-        , texture_(texture)
-        , image_data_provider_(std::move(image_data_provider))
-        , image_buffer_providers_(std::move(image_buffer_providers))
-    {
-        if (!image_data_provider_) {
             CASPAR_THROW_EXCEPTION(invalid_argument());
         }
     }
@@ -156,56 +131,7 @@ struct const_frame::impl
         }
     }
 
-    const array<const std::uint8_t>& image_data(std::size_t index) const
-    {
-        std::call_once(image_data_once_, [this] {
-            if (image_data_provider_) {
-                image_data_          = image_data_provider_();
-                image_data_provider_ = nullptr;
-
-                if (desc_.planes.size() != image_data_.size()) {
-                    CASPAR_THROW_EXCEPTION(invalid_argument());
-                }
-            }
-        });
-
-        return image_data_.at(index);
-    }
-
-    const array<const std::uint8_t>& image_data(frame_buffer_format format) const
-    {
-        {
-            std::lock_guard<std::mutex> lock(image_buffers_mutex_);
-            auto existing = image_buffers_.find(format);
-            if (existing != image_buffers_.end()) {
-                return existing->second;
-            }
-        }
-
-        auto provider = [&] {
-            std::lock_guard<std::mutex> lock(image_buffers_mutex_);
-            auto existing = image_buffer_providers_.find(format);
-            if (existing == image_buffer_providers_.end()) {
-                return const_frame::image_buffer_provider_t{};
-            }
-
-            return existing->second;
-        }();
-
-        if (!provider) {
-            if (format == frame_buffer_format::bgra) {
-                return image_data(0);
-            }
-
-            CASPAR_THROW_EXCEPTION(invalid_argument());
-        }
-
-        auto image_buffer = provider();
-
-        std::lock_guard<std::mutex> lock(image_buffers_mutex_);
-        auto result = image_buffers_.emplace(format, std::move(image_buffer));
-        return result.first->second;
-    }
+    const array<const std::uint8_t>& image_data(std::size_t index) const { return image_data_.at(index); }
 
     std::shared_ptr<core::texture> texture() { return texture_; }
 
@@ -223,20 +149,6 @@ const_frame::const_frame(const void*                            tag,
                          const core::pixel_format_desc&         desc,
                          std::shared_ptr<core::texture>         texture)
     : impl_(new impl(tag, std::move(image_data), std::move(audio_data), desc, texture))
-{
-}
-const_frame::const_frame(const void*                     tag,
-                         image_data_provider_t           image_data_provider,
-                         array<const std::int32_t>       audio_data,
-                         const core::pixel_format_desc&  desc,
-                         std::shared_ptr<core::texture>  texture,
-                         std::map<frame_buffer_format, image_buffer_provider_t> image_buffer_providers)
-    : impl_(new impl(tag,
-                     std::move(image_data_provider),
-                     std::move(audio_data),
-                     desc,
-                     texture,
-                     std::move(image_buffer_providers)))
 {
 }
 const_frame::const_frame(mutable_frame&& other)
@@ -259,10 +171,6 @@ bool                     const_frame::operator<(const const_frame& other) const 
 bool                     const_frame::operator>(const const_frame& other) const { return impl_ > other.impl_; }
 const pixel_format_desc& const_frame::pixel_format_desc() const { return impl_->desc_; }
 const array<const std::uint8_t>& const_frame::image_data(std::size_t index) const { return impl_->image_data(index); }
-const array<const std::uint8_t>& const_frame::image_data(frame_buffer_format format) const
-{
-    return impl_->image_data(format);
-}
 const array<const std::int32_t>& const_frame::audio_data() const { return impl_->audio_data_; }
 std::shared_ptr<core::texture>   const_frame::texture() const { return impl_->texture(); }
 std::size_t                      const_frame::width() const { return impl_->width(); }
@@ -275,18 +183,9 @@ const_frame                      const_frame::with_tag(const void* new_tag) cons
         return const_frame();
     }
 
-    const_frame new_frame;
-    if (impl_->image_data_provider_) {
-        new_frame = const_frame(new_tag,
-                                impl_->image_data_provider_,
-                                impl_->audio_data_,
-                                impl_->desc_,
-                                impl_->texture_,
-                                impl_->image_buffer_providers_);
-    } else {
-        std::vector<array<const std::uint8_t>> image_data_copy = impl_->image_data_;
-        new_frame = const_frame(new_tag, std::move(image_data_copy), impl_->audio_data_, impl_->desc_, impl_->texture_);
-    }
+    std::vector<array<const std::uint8_t>> image_data_copy = impl_->image_data_;
+    auto                                   new_frame =
+        const_frame(new_tag, std::move(image_data_copy), impl_->audio_data_, impl_->desc_, impl_->texture_);
 
     new_frame.impl_->geometry_ = impl_->geometry_;
     if (impl_->opaque_.has_value()) {
